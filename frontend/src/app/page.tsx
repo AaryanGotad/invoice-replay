@@ -44,6 +44,185 @@ interface ReplayResponse {
 
 const API_BASE = "http://localhost:8000";
 
+const bankSpreads = [
+  { value: 0, label: "0.0%", description: "Reference Rate" },
+  { value: 1, label: "1.0%", description: "SME Bank Markup" },
+  { value: 1.5, label: "1.5%", description: "Retail Wire Markup" },
+];
+
+function TreasurySensitivityCard({ result }: { result: ReplayResponse }) {
+  const [selectedSpread, setSelectedSpread] = useState(0);
+  const [sensitivityRate, setSensitivityRate] = useState(result.scenario_b.inr_per_usd);
+  const minRate = Math.min(
+    result.scenario_a.inr_per_usd,
+    result.scenario_b.inr_per_usd,
+  ) - 1.5;
+  const maxRate = Math.max(
+    result.scenario_a.inr_per_usd,
+    result.scenario_b.inr_per_usd,
+  ) + 1.5;
+  const simulatedCost = result.invoice_usd * sensitivityRate;
+  const budgetVariance = simulatedCost - result.budget_inr;
+  const withinBudget = simulatedCost <= result.budget_inr;
+
+  const formatINR = (value: number) =>
+    new Intl.NumberFormat("en-IN", {
+      style: "currency",
+      currency: "INR",
+      maximumFractionDigits: 2,
+    }).format(value);
+
+  return (
+    <section className="bg-white rounded-2xl p-5 border border-neutral-200/70">
+      <div className="mb-4">
+        <p className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+          Interactive Treasury Sensitivity
+        </p>
+        <h2 className="mt-1 text-lg font-semibold tracking-tight text-[#1D1D1F]">
+          Bank spread &amp; rate preview
+        </h2>
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-2">
+        <div>
+          <p className="mb-2 text-xs font-medium text-neutral-500">
+            Bank TT spread
+          </p>
+          <div
+            className="flex flex-wrap gap-1.5 rounded-xl bg-[#F5F5F7] p-1"
+            role="group"
+            aria-label="Bank TT spread"
+          >
+            {bankSpreads.map((spread) => (
+              <button
+                key={spread.value}
+                type="button"
+                aria-pressed={selectedSpread === spread.value}
+                onClick={() => setSelectedSpread(spread.value)}
+                className={`flex-1 rounded-lg px-2.5 py-2 text-left transition ${
+                  selectedSpread === spread.value
+                    ? "bg-white text-[#1D1D1F] shadow-sm"
+                    : "text-neutral-500 hover:text-neutral-800"
+                }`}
+              >
+                <span className="block text-xs font-semibold">{spread.label}</span>
+                <span className="mt-0.5 block text-[10px] leading-tight">
+                  {spread.description}
+                </span>
+              </button>
+            ))}
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            {[
+              { label: "Scenario A", scenario: result.scenario_a },
+              { label: "Scenario B", scenario: result.scenario_b },
+            ].map(({ label, scenario }) => {
+              const previewRate =
+                scenario.inr_per_usd * (1 + selectedSpread / 100);
+              const previewCost = result.invoice_usd * previewRate;
+              const previewWithinBudget = previewCost <= result.budget_inr;
+              const flippedOverBudget =
+                scenario.within_budget && !previewWithinBudget;
+              const status = flippedOverBudget
+                ? "Markup flips over budget"
+                : previewWithinBudget
+                  ? "Stays within budget"
+                  : scenario.within_budget
+                    ? "Over budget"
+                    : "Already over budget";
+
+              return (
+                <div
+                  key={label}
+                  className="rounded-xl border border-neutral-100 bg-white p-3"
+                >
+                  <p className="text-[11px] font-medium text-neutral-500">
+                    {label} preview
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-[#1D1D1F]">
+                    ₹{previewRate.toFixed(4)} / USD
+                  </p>
+                  <p className="mt-0.5 text-xs text-neutral-500">
+                    {formatINR(previewCost)}
+                  </p>
+                  <p
+                    className={`mt-1 text-[10px] font-semibold ${
+                      flippedOverBudget || !previewWithinBudget
+                        ? "text-red-600"
+                        : "text-emerald-600"
+                    }`}
+                  >
+                    {status}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#F5F5F7] p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-medium text-neutral-500">
+                Interactive USD/INR rate
+              </p>
+              <p className="mt-1 text-xl font-semibold tracking-tight text-[#1D1D1F]">
+                ₹{sensitivityRate.toFixed(2)}
+              </p>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                withinBudget
+                  ? "bg-emerald-50 text-emerald-700"
+                  : "bg-red-50 text-red-700"
+              }`}
+            >
+              {withinBudget ? "Within Budget" : "Over Budget"}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={minRate}
+            max={maxRate}
+            step="0.05"
+            value={sensitivityRate}
+            onChange={(event) => setSensitivityRate(Number(event.target.value))}
+            aria-label="Simulated USD to INR exchange rate"
+            className="mt-4 w-full accent-blue-600"
+          />
+          <div className="mt-1 flex justify-between text-[10px] text-neutral-400">
+            <span>₹{minRate.toFixed(2)}</span>
+            <span>₹{maxRate.toFixed(2)}</span>
+          </div>
+          <div className="mt-4 grid grid-cols-2 gap-3 border-t border-neutral-200 pt-3">
+            <div>
+              <p className="text-[11px] text-neutral-500">Simulated cost</p>
+              <p className="mt-0.5 text-sm font-semibold text-[#1D1D1F]">
+                {formatINR(simulatedCost)}
+              </p>
+            </div>
+            <div>
+              <p className="text-[11px] text-neutral-500">Budget variance</p>
+              <p
+                className={`mt-0.5 text-sm font-semibold ${
+                  withinBudget ? "text-emerald-600" : "text-red-600"
+                }`}
+              >
+                {budgetVariance === 0
+                  ? "At budget"
+                  : `${formatINR(Math.abs(budgetVariance))} ${
+                      withinBudget ? "under" : "over"
+                    }`}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export default function InvoiceExposurePage() {
   // Form state (initialized to a demo case where payment date flips budget fit)
   const [invoiceUsd, setInvoiceUsd] = useState<string>("10000");
@@ -305,6 +484,11 @@ export default function InvoiceExposurePage() {
                 </p>
               </div>
             </section>
+
+            <TreasurySensitivityCard
+              key={`${result.invoice_usd}-${result.budget_inr}-${result.scenario_a.inr_per_usd}-${result.scenario_b.inr_per_usd}`}
+              result={result}
+            />
 
             {/* Side-by-Side Scenario Cards */}
             <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
