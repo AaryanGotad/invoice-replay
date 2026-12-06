@@ -159,10 +159,10 @@ export default function FxTrendChart({
   };
 
   return (
-    <section className="bg-white rounded-2xl p-6 border border-neutral-200/70">
+    <section className="bg-white rounded-2xl p-6 border border-black/[0.06]">
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500">
             Historical FX Trend
           </p>
           <h2 className="mt-1 text-lg font-semibold tracking-tight text-[#1D1D1F]">
@@ -170,12 +170,12 @@ export default function FxTrendChart({
           </h2>
         </div>
         {breakevenInRange ? (
-          <div className="flex items-center gap-2 text-xs text-neutral-500">
-            <span className="h-0.5 w-5 border-t-2 border-dashed border-amber-600" />
+          <div className="flex items-center gap-2 text-xs text-slate-500 tabular-nums">
+            <span className="h-0.5 w-5 border-t-2 border-dashed border-amber-500" />
             Breakeven ₹{breakevenRate.toFixed(4)}
           </div>
         ) : (
-          <span className="self-start rounded-full bg-neutral-100 px-3 py-1.5 text-[11px] font-medium text-neutral-500 sm:max-w-[55%] sm:text-right">
+          <span className="self-start rounded-full bg-[#F5F5F7] px-3 py-1.5 text-[11px] font-medium text-slate-500 tabular-nums sm:max-w-[55%] sm:text-right">
             Breakeven Rate: ₹{breakevenRate.toFixed(4)} (outside window range)
           </span>
         )}
@@ -183,7 +183,7 @@ export default function FxTrendChart({
 
       <svg
         viewBox="0 0 800 260"
-        className="w-full h-auto overflow-visible"
+        className="w-full h-auto overflow-visible tabular-nums"
         role="img"
         aria-label="Historical INR per USD trend chart with breakeven and scenario markers"
         onMouseLeave={() => setHoveredIndex(null)}
@@ -208,14 +208,15 @@ export default function FxTrendChart({
                 x2={chart.width - chart.right}
                 y1={y}
                 y2={y}
-                stroke="#E5E7EB"
+                stroke="#000000"
+                strokeOpacity="0.06"
                 strokeWidth="1"
               />
               <text
                 x={chart.left - 10}
                 y={y + 4}
                 textAnchor="end"
-                fill="#8E8E93"
+                fill="#6E6E73"
                 fontSize="11"
                 fontWeight="500"
               >
@@ -232,7 +233,7 @@ export default function FxTrendChart({
               x2={chart.width - chart.right}
               y1={breakevenY}
               y2={breakevenY}
-              stroke="#D97706"
+              stroke="#F59E0B"
               strokeWidth="1.5"
               strokeDasharray="6 4"
             />
@@ -276,7 +277,7 @@ export default function FxTrendChart({
             x2={activePoint.x}
             y1={chart.top}
             y2={chart.top + plotHeight}
-            stroke="#9CA3AF"
+            stroke="#1D1D1F" strokeOpacity="0.25"
             strokeWidth="1"
             strokeDasharray="3 4"
           />
@@ -331,13 +332,13 @@ export default function FxTrendChart({
               height={tooltipHeight}
               rx="10"
               fill="white"
-              stroke="#E5E7EB"
+              stroke="#000000" strokeOpacity="0.08"
               filter="drop-shadow(0 3px 8px rgb(15 23 42 / 0.12))"
             />
             <text
               x={tooltipX + 12}
               y={tooltipY + 19}
-              fill="#6B7280"
+              fill="#6E6E73"
               fontSize="10"
               fontWeight="500"
             >
@@ -374,7 +375,7 @@ export default function FxTrendChart({
             x={points[index].x}
             y={chart.height - 9}
             textAnchor="middle"
-            fill="#8E8E93"
+            fill="#6E6E73"
             fontSize="11"
             fontWeight="500"
           >
