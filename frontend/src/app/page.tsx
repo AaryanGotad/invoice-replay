@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import FxTrendChart from "@/components/FxTrendChart";
 
 // TypeScript interfaces matching FastAPI's Pydantic response models
@@ -47,10 +47,11 @@ interface ReplayResponse {
 const API_BASE = (
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
 ).replace(/\/+$/, "");
+const FIRST_RATE_DATE = "1999-01-04";
 
 const bankSpreads = [
-  { value: 0, label: "0.0%", description: "Reference Rate" },
-  { value: 1, label: "1.0%", description: "SME Bank Markup" },
+  { value: 0, label: "0%", description: "Reference Rate" },
+  { value: 1, label: "1%", description: "SME Bank Markup" },
   { value: 1.5, label: "1.5%", description: "Retail Wire Markup" },
 ];
 
@@ -84,6 +85,40 @@ const formatUSD = (value: number) =>
     currency: "USD",
     maximumFractionDigits: 2,
   }).format(value);
+
+const formatPercent = (value: number) =>
+  new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(value);
+
+const getApiErrorMessage = (detail: unknown, fallback: string) => {
+  if (typeof detail === "string") return detail;
+  if (!Array.isArray(detail)) return fallback;
+
+  const fieldLabels: Record<string, string> = {
+    invoice_usd: "Invoice amount",
+    budget_inr: "Total budget",
+    date_a: "Payment date A",
+    date_b: "Payment date B",
+  };
+  const messages = detail.flatMap((issue) => {
+    if (
+      typeof issue !== "object" ||
+      issue === null ||
+      !("msg" in issue) ||
+      typeof issue.msg !== "string"
+    ) {
+      return [];
+    }
+
+    const location =
+      "loc" in issue && Array.isArray(issue.loc)
+        ? issue.loc[issue.loc.length - 1]
+        : undefined;
+    const label = typeof location === "string" ? fieldLabels[location] : undefined;
+    return [`${label ? `${label}: ` : ""}${issue.msg}`];
+  });
+
+  return messages.length > 0 ? messages.join(" ") : fallback;
+};
 
 /* ---------- Primitives ---------- */
 
@@ -199,7 +234,7 @@ function UtilizationBar({ cost, budget }: { cost: number; budget: number }) {
       <div className="mb-1.5 flex items-baseline justify-between text-[11px]">
         <span className="text-slate-500">Budget utilization</span>
         <span className="font-semibold text-[#1D1D1F] tabular-nums">
-          {(ratio * 100).toFixed(1)}%
+          {formatPercent(ratio * 100)}%
         </span>
       </div>
       <div
@@ -208,7 +243,7 @@ function UtilizationBar({ cost, budget }: { cost: number; budget: number }) {
         aria-label="Converted cost as a share of budget"
         aria-valuemin={0}
         aria-valuemax={120}
-        aria-valuenow={Number((ratio * 100).toFixed(1))}
+        aria-valuenow={Number((ratio * 100).toFixed(2))}
       >
         <div
           className={`h-full rounded-full transition-[width] duration-700 ${EASE} ${
@@ -724,6 +759,7 @@ export default function InvoiceExposurePage() {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [serverWaking, setServerWaking] = useState<boolean>(true);
+  const simulationRequestId = useRef(0);
 
   // Extra AI Feature: Raw Invoice Text Extractor state
   const [rawInvoice, setRawInvoice] = useState<string>("");
@@ -760,14 +796,66 @@ export default function InvoiceExposurePage() {
     };
   }, []);
 
+  const clearCurrentScenario = () => {
+    simulationRequestId.current += 1;
+    setResult(null);
+    setError(null);
+    setLoading(false);
+  };
+
   const runSimulation = async (
     usd = invoiceUsd,
     budget = budgetInr,
     dA = dateA,
     dB = dateB,
   ) => {
-    setLoading(true);
+    const requestId = ++simulationRequestId.current;
+    setResult(null);
     setError(null);
+    const today = new Date().toISOString().slice(0, 10);
+    const invoiceAmount = Number(usd);
+    const budgetAmount = Number(budget);
+
+    if (!Number.isFinite(invoiceAmount) || invoiceAmount <= 0) {
+      setError("Invoice amount must be greater than zero.");
+      setLoading(false);
+      return;
+    }
+    if (!Number.isFinite(budgetAmount) || budgetAmount <= 0) {
+      setError("Total budget must be greater than zero.");
+      setLoading(false);
+      return;
+    }
+
+    for (const [label, selectedDate] of [
+      ["Payment date A", dA],
+      ["Payment date B", dB],
+    ]) {
+      if (!selectedDate) {
+        setError(`${label} is required.`);
+        setLoading(false);
+        return;
+      }
+      if (selectedDate < FIRST_RATE_DATE) {
+        setError(
+          `${label} must be on or after January 4, 1999, when Frankfurter FX history begins.`,
+        );
+        setLoading(false);
+        return;
+      }
+      if (selectedDate > today) {
+        setError(`${label} cannot be in the future.`);
+        setLoading(false);
+        return;
+      }
+    }
+    if (dA === dB) {
+      setError("Choose two different payment dates to compare FX exposure.");
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
     try {
       const res = await fetch(`${API_BASE}/api/replay`, {
         method: "POST",
@@ -780,12 +868,18 @@ export default function InvoiceExposurePage() {
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Failed to fetch FX replay.");
-      setResult(data);
+      if (!res.ok) {
+        throw new Error(
+          getApiErrorMessage(data.detail, "Failed to fetch FX replay."),
+        );
+      }
+      if (requestId === simulationRequestId.current) setResult(data);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Unexpected error occurred.");
+      if (requestId === simulationRequestId.current) {
+        setError(err instanceof Error ? err.message : "Unexpected error occurred.");
+      }
     } finally {
-      setLoading(false);
+      if (requestId === simulationRequestId.current) setLoading(false);
     }
   };
 
@@ -811,6 +905,8 @@ export default function InvoiceExposurePage() {
 
   const handleExtractInvoice = async () => {
     if (!rawInvoice.trim()) return;
+    clearCurrentScenario();
+    const requestId = simulationRequestId.current;
     setExtracting(true);
     try {
       const res = await fetch(`${API_BASE}/api/extract-invoice`, {
@@ -819,12 +915,16 @@ export default function InvoiceExposurePage() {
         body: JSON.stringify({ raw_text: rawInvoice }),
       });
       const data = await res.json();
-      if (data.invoice_usd) setInvoiceUsd(String(data.invoice_usd));
-      if (data.suggested_budget_inr) setBudgetInr(String(data.suggested_budget_inr));
-      if (data.date_a) setDateA(data.date_a);
-      if (data.date_b) setDateB(data.date_b);
+      if (requestId === simulationRequestId.current) {
+        if (data.invoice_usd) setInvoiceUsd(String(data.invoice_usd));
+        if (data.suggested_budget_inr) setBudgetInr(String(data.suggested_budget_inr));
+        if (data.date_a) setDateA(data.date_a);
+        if (data.date_b) setDateB(data.date_b);
+      }
     } catch {
-      setError("Could not parse invoice text. Check backend API key.");
+      if (requestId === simulationRequestId.current) {
+        setError("Could not parse invoice text. Check backend API key.");
+      }
     } finally {
       setExtracting(false);
     }
@@ -941,7 +1041,10 @@ export default function InvoiceExposurePage() {
                     id="raw-invoice"
                     type="text"
                     value={rawInvoice}
-                    onChange={(e) => setRawInvoice(e.target.value)}
+                    onChange={(e) => {
+                      clearCurrentScenario();
+                      setRawInvoice(e.target.value);
+                    }}
                     placeholder="e.g. Invoice #882 for $12,500 USD issued 2026-10-15, due 2026-11-29"
                     className={`${inputClass} flex-1`}
                   />
@@ -976,7 +1079,10 @@ export default function InvoiceExposurePage() {
                       type="number"
                       inputMode="decimal"
                       value={invoiceUsd}
-                      onChange={(e) => setInvoiceUsd(e.target.value)}
+                      onChange={(e) => {
+                        clearCurrentScenario();
+                        setInvoiceUsd(e.target.value);
+                      }}
                       className={inputClass}
                     />
                   </Field>
@@ -986,7 +1092,10 @@ export default function InvoiceExposurePage() {
                       type="number"
                       inputMode="decimal"
                       value={budgetInr}
-                      onChange={(e) => setBudgetInr(e.target.value)}
+                      onChange={(e) => {
+                        clearCurrentScenario();
+                        setBudgetInr(e.target.value);
+                      }}
                       className={inputClass}
                     />
                   </Field>
@@ -1000,7 +1109,10 @@ export default function InvoiceExposurePage() {
                       id="date-a"
                       type="date"
                       value={dateA}
-                      onChange={(e) => setDateA(e.target.value)}
+                      onChange={(e) => {
+                        clearCurrentScenario();
+                        setDateA(e.target.value);
+                      }}
                       className={inputClass}
                     />
                   </Field>
@@ -1009,7 +1121,10 @@ export default function InvoiceExposurePage() {
                       id="date-b"
                       type="date"
                       value={dateB}
-                      onChange={(e) => setDateB(e.target.value)}
+                      onChange={(e) => {
+                        clearCurrentScenario();
+                        setDateB(e.target.value);
+                      }}
                       className={inputClass}
                     />
                   </Field>
@@ -1061,6 +1176,16 @@ export default function InvoiceExposurePage() {
         {result && (
           <>
             {/* KPI strip */}
+            {result.scenario_a.effective_date === result.scenario_b.effective_date && (
+              <div
+                role="status"
+                className="rounded-xl border border-blue-200/70 bg-blue-50 px-4 py-3 text-sm text-blue-800"
+              >
+                Both payment dates use the same available FX rate date (
+                {result.scenario_a.effective_date}), so their converted costs match and the
+                difference is ₹0.00.
+              </div>
+            )}
             <section className="grid gap-4 md:grid-cols-3" aria-label="Key results">
               <div className={`${SURFACE} p-5`}>
                 <p className="text-xs text-slate-500">Cost difference (B − A)</p>
@@ -1072,7 +1197,7 @@ export default function InvoiceExposurePage() {
                   FX move{" "}
                   <span className="font-medium text-[#1D1D1F] tabular-nums">
                     {result.rate_change_pct > 0 ? "+" : ""}
-                    {result.rate_change_pct}%
+                    {formatPercent(result.rate_change_pct)}%
                   </span>{" "}
                   on {formatUSD(result.invoice_usd)}
                 </p>

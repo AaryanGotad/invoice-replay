@@ -31,6 +31,7 @@ app.add_middleware(
 )
 
 FRANKFURTER_BASE = "https://api.frankfurter.dev/v1"
+FRANKFURTER_FIRST_RATE_DATE = date(1999, 1, 4)
 # Keep recent history in memory; older dates continue to use Frankfurter.
 FX_RATE_CACHE_DAYS = 5 * 365
 FX_RATE_CACHE_MAX_ENTRIES = 2048
@@ -216,6 +217,14 @@ async def fetch_historical_usd_inr(client: httpx.AsyncClient, target_date: date)
     """
     Fetches USD->INR rate from Frankfurter.dev and returns (effective_date_str, rate).
     """
+    if target_date < FRANKFURTER_FIRST_RATE_DATE:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Date {target_date} is before the first available Frankfurter rate "
+                f"({FRANKFURTER_FIRST_RATE_DATE.isoformat()})."
+            ),
+        )
     if target_date > date.today():
         raise HTTPException(status_code=400, detail=f"Date {target_date} cannot be in the future.")
 
@@ -239,7 +248,7 @@ async def fetch_historical_usd_inr(client: httpx.AsyncClient, target_date: date)
 
 async def fetch_rate_window(client: httpx.AsyncClient, start_d: date, end_d: date) -> List[TrendPoint]:
     """Fetches daily USD->INR rates across the window around the two payment dates."""
-    low = min(start_d, end_d) - timedelta(days=7)
+    low = max(min(start_d, end_d) - timedelta(days=7), FRANKFURTER_FIRST_RATE_DATE)
     high = min(max(start_d, end_d) + timedelta(days=7), date.today())
     cached_points, missing_windows = _get_cached_fx_rate_window((low, high))
     points_by_date = {date.fromisoformat(point.date): point for point in cached_points}
@@ -295,15 +304,105 @@ def build_scenario(label: str, req_d: date, eff_d_str: str, rate: float, usd: fl
     )
 
 
-async def generate_treasury_commentary(payload: dict) -> TreasuryAIInsight:
+def build_fallback_insight(
+    scenario_a: ScenarioResult,
+    scenario_b: ScenarioResult,
+    cost_difference_inr: float,
+    budget_status_flipped: bool,
+    breakeven_rate: float,
+    rate_change_pct: float,
+) -> TreasuryAIInsight:
+    """Build a rule-based brief from the verified replay results."""
+    variance_a = scenario_a.budget_variance_inr
+    variance_b = scenario_b.budget_variance_inr
+    over_a = variance_a < 0
+    over_b = variance_b < 0
+
+    if budget_status_flipped:
+        headline = "Payment timing decides whether this invoice fits your budget"
+    elif over_a and over_b:
+        headline = "Both payment dates exceed your budget"
+    else:
+        headline = "Both payment dates stay within your budget"
+
+    def side(label: str, scenario: ScenarioResult) -> str:
+        variance = scenario.budget_variance_inr
+        if variance < 0:
+            budget_status = f"₹{abs(variance):,.2f} over budget."
+        elif variance > 0:
+            budget_status = f"₹{variance:,.2f} under budget."
+        else:
+            budget_status = "Exactly at budget."
+
+        return (
+            f"On {scenario.effective_date} ({label}), the invoice costs "
+            f"₹{scenario.converted_inr:,.2f} at "
+            f"₹{scenario.inr_per_usd:.4f} per USD. {budget_status}"
+        )
+
+    if cost_difference_inr > 0:
+        delta_summary = f"Waiting until Scenario B costs ₹{cost_difference_inr:,.2f} more."
+    elif cost_difference_inr < 0:
+        delta_summary = f"Waiting until Scenario B costs ₹{abs(cost_difference_inr):,.2f} less."
+    else:
+        delta_summary = "The converted cost is unchanged between the two dates."
+
+    explanation = (
+        f"{side('Scenario A', scenario_a)} "
+        f"{side('Scenario B', scenario_b)} "
+        f"{delta_summary} USD/INR moves {rate_change_pct:+.2f}%. "
+        f"Your breakeven rate is ₹{breakeven_rate:.4f} per USD."
+    )
+
+    worst_rate = max(scenario_a.inr_per_usd, scenario_b.inr_per_usd)
+    buffer_pct = (breakeven_rate - worst_rate) / breakeven_rate * 100
+    if budget_status_flipped:
+        cheaper = "A" if scenario_a.converted_inr < scenario_b.converted_inr else "B"
+        first_recommendation = (
+            f"Pay on the Scenario {cheaper} date, or split the payment across both dates, "
+            "since only one of them fits the budget."
+        )
+    elif over_a and over_b:
+        first_recommendation = (
+            "Both dates breach the budget, so negotiate the invoice amount or raise the "
+            "budget before paying."
+        )
+    else:
+        first_recommendation = (
+            "Both dates fit the budget, so choose based on working-capital needs rather than FX."
+        )
+
+    if buffer_pct >= 0:
+        second_recommendation = (
+            f"At the worse of the two rates you have a {buffer_pct:.2f}% cushion before "
+            "the breakeven rate is hit."
+        )
+    else:
+        second_recommendation = (
+            f"The worse rate is {abs(buffer_pct):.2f}% above breakeven, so consider a "
+            "forward contract or paying earlier."
+        )
+
+    return TreasuryAIInsight(
+        headline=headline,
+        variance_explanation=explanation,
+        hedging_recommendations=[
+            first_recommendation,
+            second_recommendation,
+            "Ask your bank for its TT selling rate before wiring. A 1-1.5% markup can "
+            "change a borderline result (try the spread toggle below).",
+        ],
+        model_used="fallback-deterministic",
+    )
+
+
+async def generate_treasury_commentary(
+    payload: dict,
+    fallback_insight: TreasuryAIInsight,
+) -> TreasuryAIInsight:
     """Calls Google AI Studio (free tier) with deterministic numbers grounded in prompt."""
     if not os.getenv("GEMINI_API_KEY"):
-        return TreasuryAIInsight(
-            headline="AI Commentary Offline (Set GEMINI_API_KEY)",
-            variance_explanation="Deterministic FX calculations succeeded. Add a free Google AI Studio key in backend/.env to enable CFO commentary.",
-            hedging_recommendations=["Lock forward rates when USD/INR approaches your breakeven rate."],
-            model_used="none",
-        )
+        return fallback_insight
 
     prompt = f"""
 You are a senior corporate treasury analyst advising an Indian SME paying a USD supplier invoice.
@@ -323,13 +422,6 @@ Verified Data:
 - Cost Delta (B - A): ₹{payload['cost_difference_inr']:,.2f} ({payload['rate_change_pct']:+.2f}%)
 - Budget Status Flipped Between Dates: {payload['budget_status_flipped']}
 """
-    fallback_insight = TreasuryAIInsight(
-        headline="FX Exposure Computed Successfully",
-        variance_explanation="External AI commentary was unavailable or timed out; deterministic FX calculations are available.",
-        hedging_recommendations=["Review breakeven rate threshold before executing wire transfer."],
-        model_used="fallback-deterministic",
-    )
-
     async def request_commentary() -> TreasuryAIInsight:
         for model_id in ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]:
             try:
@@ -377,6 +469,28 @@ def health_check():
 
 @app.post("/api/replay", response_model=ReplayResponse)
 async def replay_invoice_exposure(req: ReplayRequest):
+    if req.date_a == req.date_b:
+        raise HTTPException(
+            status_code=400,
+            detail="Choose two different payment dates to compare FX exposure.",
+        )
+
+    for label, selected_date in (("Payment date A", req.date_a), ("Payment date B", req.date_b)):
+        if selected_date < FRANKFURTER_FIRST_RATE_DATE:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"{label} must be on or after "
+                    f"{FRANKFURTER_FIRST_RATE_DATE.isoformat()}, the first available "
+                    "Frankfurter rate date."
+                ),
+            )
+        if selected_date > date.today():
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label} cannot be in the future.",
+            )
+
     async with httpx.AsyncClient() as client:
         (eff_a, rate_a), (eff_b, rate_b), trend_series = await asyncio.gather(
             fetch_historical_usd_inr(client, req.date_a),
@@ -403,7 +517,15 @@ async def replay_invoice_exposure(req: ReplayRequest):
         "budget_status_flipped": flipped,
     }
 
-    ai_insight = await generate_treasury_commentary(summary_dict)
+    fallback_insight = build_fallback_insight(
+        scenario_a=scen_a,
+        scenario_b=scen_b,
+        cost_difference_inr=cost_diff,
+        budget_status_flipped=flipped,
+        breakeven_rate=breakeven_rate,
+        rate_change_pct=rate_change_pct,
+    )
+    ai_insight = await generate_treasury_commentary(summary_dict, fallback_insight)
 
     return ReplayResponse(
         **summary_dict,
