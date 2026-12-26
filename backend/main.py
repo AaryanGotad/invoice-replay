@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import json
+from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from typing import Optional, List
 import httpx
@@ -16,22 +17,33 @@ load_dotenv()
 app = FastAPI(title="INR-USD Invoice Exposure Replay API")
 logger = logging.getLogger(__name__)
 
-# Allow Next.js dev server to call FastAPI
+# Allow configured frontend origins to call FastAPI
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
+        if origin.strip()
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 FRANKFURTER_BASE = "https://api.frankfurter.dev/v1"
+# Keep recent history in memory; older dates continue to use Frankfurter.
+FX_RATE_CACHE_DAYS = 5 * 365
+FX_RATE_CACHE_MAX_ENTRIES = 2048
+FX_RATE_WINDOW_CACHE_MAX_POINTS = 2048
+FX_RATE_WINDOW_CACHE_MAX_WINDOWS = 16
+GEMINI_REQUEST_TIMEOUT_SECONDS = 15.0
+TREASURY_COMMENTARY_TIMEOUT_SECONDS = 20.0
 
 # Google AI Studio OpenAI-compatible client (Free Tier)
 gemini_client = AsyncOpenAI(
     api_key=os.getenv("GEMINI_API_KEY", ""),
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-    timeout=8.0,
+    timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
     max_retries=0,
 )
 
@@ -87,12 +99,129 @@ class InvoiceExtractRequest(BaseModel):
 
 
 # ---------- Helper Functions ----------
+fx_rate_cache: OrderedDict[date, tuple[str, float]] = OrderedDict()
+fx_rate_window_cache: OrderedDict[tuple[date, date], tuple[TrendPoint, ...]] = OrderedDict()
+_cached_window_point_count = 0
+_last_cache_prune_date = date.today()
+
+
+def _prune_fx_rate_cache() -> date:
+    global _cached_window_point_count, _last_cache_prune_date
+
+    today = date.today()
+    if today != _last_cache_prune_date:
+        cutoff = today - timedelta(days=FX_RATE_CACHE_DAYS)
+        for cached_date in list(fx_rate_cache):
+            if cached_date < cutoff:
+                del fx_rate_cache[cached_date]
+
+        for window in list(fx_rate_window_cache):
+            if window[0] < cutoff:
+                cached_points = fx_rate_window_cache.pop(window)
+                _cached_window_point_count -= len(cached_points)
+
+        _last_cache_prune_date = today
+
+    return today - timedelta(days=FX_RATE_CACHE_DAYS)
+
+
+def _get_cached_fx_rate(target_date: date) -> Optional[tuple[str, float]]:
+    _prune_fx_rate_cache()
+    cached_rate = fx_rate_cache.get(target_date)
+    if cached_rate is not None:
+        fx_rate_cache.move_to_end(target_date)
+    return cached_rate
+
+
+def _cache_fx_rate(target_date: date, effective_date: str, rate: float) -> None:
+    cutoff = _prune_fx_rate_cache()
+    if target_date < cutoff:
+        return
+
+    fx_rate_cache[target_date] = (effective_date, rate)
+    fx_rate_cache.move_to_end(target_date)
+    while len(fx_rate_cache) > FX_RATE_CACHE_MAX_ENTRIES:
+        fx_rate_cache.popitem(last=False)
+
+
+def _get_cached_fx_rate_window(
+    window: tuple[date, date],
+) -> tuple[tuple[TrendPoint, ...], list[tuple[date, date]]]:
+    _prune_fx_rate_cache()
+    requested_start, requested_end = window
+    covered_until = requested_start
+    points_by_date: dict[date, TrendPoint] = {}
+    used_windows = []
+    missing_windows = []
+
+    for cached_window in sorted(fx_rate_window_cache, key=lambda value: value[0]):
+        cached_start, cached_end = cached_window
+        if cached_end < covered_until:
+            continue
+        if cached_start > covered_until:
+            missing_end = min(requested_end, cached_start - timedelta(days=1))
+            missing_windows.append((covered_until, missing_end))
+            covered_until = missing_end + timedelta(days=1)
+            if covered_until > requested_end:
+                break
+
+        used_windows.append(cached_window)
+        for point in fx_rate_window_cache[cached_window]:
+            point_date = date.fromisoformat(point.date)
+            if requested_start <= point_date <= requested_end:
+                points_by_date[point_date] = point
+
+        covered_until = max(covered_until, cached_end + timedelta(days=1))
+        if covered_until > requested_end:
+            break
+
+    if covered_until <= requested_end:
+        missing_windows.append((covered_until, requested_end))
+
+    for used_window in used_windows:
+        fx_rate_window_cache.move_to_end(used_window)
+
+    cached_points = tuple(points_by_date[key] for key in sorted(points_by_date))
+    return cached_points, missing_windows
+
+
+def _cache_fx_rate_window(
+    window: tuple[date, date],
+    points: List[TrendPoint],
+) -> None:
+    global _cached_window_point_count
+
+    cutoff = _prune_fx_rate_cache()
+    if (
+        window[0] < cutoff
+        or len(points) > FX_RATE_WINDOW_CACHE_MAX_POINTS
+    ):
+        return
+
+    previous_points = fx_rate_window_cache.pop(window, ())
+    _cached_window_point_count -= len(previous_points)
+
+    while fx_rate_window_cache and (
+        len(fx_rate_window_cache) >= FX_RATE_WINDOW_CACHE_MAX_WINDOWS
+        or _cached_window_point_count + len(points) > FX_RATE_WINDOW_CACHE_MAX_POINTS
+    ):
+        _, oldest_points = fx_rate_window_cache.popitem(last=False)
+        _cached_window_point_count -= len(oldest_points)
+
+    fx_rate_window_cache[window] = tuple(points)
+    _cached_window_point_count += len(points)
+
+
 async def fetch_historical_usd_inr(client: httpx.AsyncClient, target_date: date) -> tuple[str, float]:
     """
     Fetches USD->INR rate from Frankfurter.dev and returns (effective_date_str, rate).
     """
     if target_date > date.today():
         raise HTTPException(status_code=400, detail=f"Date {target_date} cannot be in the future.")
+
+    cached_rate = _get_cached_fx_rate(target_date)
+    if cached_rate is not None:
+        return cached_rate
 
     url = f"{FRANKFURTER_BASE}/{target_date.isoformat()}"
     resp = await client.get(url, params={"base": "USD", "symbols": "INR"}, timeout=10.0)
@@ -104,6 +233,7 @@ async def fetch_historical_usd_inr(client: httpx.AsyncClient, target_date: date)
     data = resp.json()
     effective_date = data["date"]
     rate = float(data["rates"]["INR"])
+    _cache_fx_rate(target_date, effective_date, rate)
     return effective_date, rate
 
 
@@ -111,12 +241,27 @@ async def fetch_rate_window(client: httpx.AsyncClient, start_d: date, end_d: dat
     """Fetches daily USD->INR rates across the window around the two payment dates."""
     low = min(start_d, end_d) - timedelta(days=7)
     high = min(max(start_d, end_d) + timedelta(days=7), date.today())
-    url = f"{FRANKFURTER_BASE}/{low.isoformat()}..{high.isoformat()}"
-    resp = await client.get(url, params={"base": "USD", "symbols": "INR"}, timeout=10.0)
-    if resp.status_code != 200:
-        return []
-    rates_map = resp.json().get("rates", {})
-    return [TrendPoint(date=d, rate=float(v["INR"])) for d, v in sorted(rates_map.items())]
+    cached_points, missing_windows = _get_cached_fx_rate_window((low, high))
+    points_by_date = {date.fromisoformat(point.date): point for point in cached_points}
+
+    for missing_start, missing_end in missing_windows:
+        url = f"{FRANKFURTER_BASE}/{missing_start.isoformat()}..{missing_end.isoformat()}"
+        resp = await client.get(url, params={"base": "USD", "symbols": "INR"}, timeout=10.0)
+        if resp.status_code != 200:
+            return []
+
+        rates_map = resp.json().get("rates", {})
+        missing_points = [
+            TrendPoint(date=day, rate=float(values["INR"]))
+            for day, values in sorted(rates_map.items())
+        ]
+        for point in missing_points:
+            point_date = date.fromisoformat(point.date)
+            points_by_date[point_date] = point
+            _cache_fx_rate(point_date, point.date, point.rate)
+        _cache_fx_rate_window((missing_start, missing_end), missing_points)
+
+    return [points_by_date[key] for key in sorted(points_by_date)]
 
 
 def build_scenario(label: str, req_d: date, eff_d_str: str, rate: float, usd: float, budget: float) -> ScenarioResult:
@@ -186,7 +331,7 @@ Verified Data:
     )
 
     async def request_commentary() -> TreasuryAIInsight:
-        for model_id in ["gemini-4-hydrogen", "gemini-3.8-flash"]:
+        for model_id in ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash"]:
             try:
                 completion = await gemini_client.chat.completions.create(
                     model=model_id,
@@ -207,9 +352,15 @@ Verified Data:
         return fallback_insight
 
     try:
-        return await asyncio.wait_for(request_commentary(), timeout=8.0)
+        return await asyncio.wait_for(
+            request_commentary(),
+            timeout=TREASURY_COMMENTARY_TIMEOUT_SECONDS,
+        )
     except asyncio.TimeoutError:
-        logger.warning("Gemini commentary exceeded its 8-second deadline.")
+        logger.warning(
+            "Gemini commentary exceeded its %s-second deadline.",
+            TREASURY_COMMENTARY_TIMEOUT_SECONDS,
+        )
         return fallback_insight
 
 
@@ -217,6 +368,12 @@ Verified Data:
 @app.get("/")
 def read_root():
     return {"message": "Welcome to the INR USD Invoice Exposure Replay API!"}
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
 
 @app.post("/api/replay", response_model=ReplayResponse)
 async def replay_invoice_exposure(req: ReplayRequest):
@@ -264,7 +421,7 @@ Extract invoice details from this text into JSON with keys:
 Text: {req.raw_text}
 """
     completion = await gemini_client.chat.completions.create(
-        model="gemini-4-hydrogen",
+        model="gemini-helium",
         messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
         temperature=0.0,

@@ -1,19 +1,21 @@
 "use client";
 
-import React, { useId, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import FxTrendChart from "@/components/FxTrendChart";
 
 // TypeScript interfaces matching FastAPI's Pydantic response models
+
+// For each date a projected Scenario
 interface ScenarioResult {
   label: string;
-  requested_date: string;
-  effective_date: string;
-  is_fallback: boolean;
-  fallback_note: string;
-  inr_per_usd: number;
-  converted_inr: number;
+  requested_date: string; // Original date
+  effective_date: string; // Fallback date is inr conversion rate for original is not available
+  is_fallback: boolean; // Whether conversion rate for requested_date is available or not
+  fallback_note: string; 
+  inr_per_usd: number; // Current rate of inr per usd
+  converted_inr: number; // USD invoice amount converted to INR
   budget_variance_inr: number;
-  within_budget: boolean;
+  within_budget: boolean; // Whether the converted amount is within budget
   hand_calc_formula: string;
 }
 
@@ -30,11 +32,11 @@ interface TreasuryAIInsight {
 }
 
 interface ReplayResponse {
-  invoice_usd: number;
-  budget_inr: number;
+  invoice_usd: number; // Invoice amount
+  budget_inr: number; // Budget of the small buisness
   breakeven_rate: number;
-  scenario_a: ScenarioResult;
-  scenario_b: ScenarioResult;
+  scenario_a: ScenarioResult; // Projection for date A
+  scenario_b: ScenarioResult; // Projection for date B
   cost_difference_inr: number;
   rate_change_pct: number;
   budget_status_flipped: boolean;
@@ -42,7 +44,9 @@ interface ReplayResponse {
   ai_insight: TreasuryAIInsight;
 }
 
-const API_BASE = "http://localhost:8000";
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
 
 const bankSpreads = [
   { value: 0, label: "0.0%", description: "Reference Rate" },
@@ -66,6 +70,7 @@ const EASE = "ease-[cubic-bezier(0.22,1,0.36,1)]";
 const SURFACE = "rounded-2xl border border-black/[0.06] bg-white";
 const EYEBROW = "text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-500";
 
+// Correctly format INR & USD amounts
 const formatINR = (value: number) =>
   new Intl.NumberFormat("en-IN", {
     style: "currency",
@@ -718,6 +723,7 @@ export default function InvoiceExposurePage() {
   const [result, setResult] = useState<ReplayResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [serverWaking, setServerWaking] = useState<boolean>(true);
 
   // Extra AI Feature: Raw Invoice Text Extractor state
   const [rawInvoice, setRawInvoice] = useState<string>("");
@@ -726,6 +732,33 @@ export default function InvoiceExposurePage() {
   const [activePreset, setActivePreset] = useState<"budget_flip" | "weekend_fallback" | null>(
     null,
   );
+
+  useEffect(() => {
+    let cancelled = false;
+    let retryTimeout: ReturnType<typeof setTimeout>;
+
+    const checkServerHealth = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/health`, { cache: "no-store" });
+        if (response.ok) {
+          if (!cancelled) setServerWaking(false);
+          return;
+        }
+      } catch {
+        // The backend may still be starting; retry below.
+      }
+
+      if (!cancelled) {
+        retryTimeout = setTimeout(() => void checkServerHealth(), 5000);
+      }
+    };
+
+    void checkServerHealth();
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimeout);
+    };
+  }, []);
 
   const runSimulation = async (
     usd = invoiceUsd,
@@ -805,6 +838,19 @@ export default function InvoiceExposurePage() {
   return (
     <main className="min-h-screen bg-[#F5F5F7] px-4 py-10 font-sans text-[#1D1D1F] antialiased sm:px-8 sm:py-14">
       <div className="mx-auto flex max-w-6xl flex-col gap-8">
+        {serverWaking && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2 rounded-xl border border-amber-200/70 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800"
+          >
+            <span
+              aria-hidden="true"
+              className="h-3 w-3 animate-spin rounded-full border-2 border-amber-300 border-t-amber-800"
+            />
+            Waking the server, about 30 seconds on the first visit.
+          </div>
+        )}
         {/* Header */}
         <header className="flex flex-col justify-between gap-5 md:flex-row md:items-end">
           <div className="max-w-2xl">
@@ -972,10 +1018,25 @@ export default function InvoiceExposurePage() {
             </div>
 
             <div className="mt-6 flex flex-col-reverse gap-4 border-t border-black/[0.06] pt-5 sm:flex-row sm:items-center sm:justify-between">
-              <p className="text-xs leading-relaxed text-slate-500">
-                Source: Central Bank Reference Rates via Frankfurter API · Weekend/Holiday
-                Fallback: Prior Business Day
-              </p>
+              <div>
+                <p className="text-xs leading-relaxed text-slate-500">
+                  Source: Central Bank Reference Rates via Frankfurter API · Weekend/Holiday
+                  Fallback: Prior Business Day
+                </p>
+                {loading && (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    className="mt-2 flex items-center gap-2 text-xs font-medium text-blue-700"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="h-3 w-3 animate-spin rounded-full border-2 border-blue-200 border-t-blue-700"
+                    />
+                    Fetching FX data and waiting for AI Treasury insights…
+                  </p>
+                )}
+              </div>
               <button
                 type="submit"
                 disabled={loading}
@@ -1119,6 +1180,7 @@ export default function InvoiceExposurePage() {
             <strong className="font-semibold text-slate-600">AI Disclosure:</strong> Deterministic
             FX conversion &amp; fallback logic engineered in Python/FastAPI; treasury narrative
             &amp; invoice extraction powered via Google AI Studio (
+            <code className="font-mono">gemini-helium</code> /{" "}  
             <code className="font-mono">gemini-4-hydrogen</code> /{" "}
             <code className="font-mono">gemini-3.8-flash</code>), grounded in the deterministic
             Python math.
