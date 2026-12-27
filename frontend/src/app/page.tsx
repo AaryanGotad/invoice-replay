@@ -765,9 +765,12 @@ export default function InvoiceExposurePage() {
   const [rawInvoice, setRawInvoice] = useState<string>("");
   const [extracting, setExtracting] = useState<boolean>(false);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
-  const [activePreset, setActivePreset] = useState<"budget_flip" | "weekend_fallback" | null>(
-    null,
-  );
+  const [activePreset, setActivePreset] = useState<
+    "budget_flip" | "weekend_fallback" | "market_holiday" | null
+  >(null);
+  const [expandedDemo, setExpandedDemo] = useState<
+    "budget_flip" | "weekend_fallback" | "market_holiday" | null
+  >(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -883,8 +886,10 @@ export default function InvoiceExposurePage() {
     }
   };
 
-  // One-click presets demonstrating PS1 required edge cases
-  const applyPreset = (type: "budget_flip" | "weekend_fallback") => {
+  // One-click presets demonstrating FX and budget edge cases
+  const applyPreset = (
+    type: "budget_flip" | "weekend_fallback" | "market_holiday",
+  ) => {
     setActivePreset(type);
     if (type === "budget_flip") {
       // Jan 2, 2025 (~85.75 INR/USD -> ₹8,57,500 Under Budget) vs Feb 5, 2025 (~87.45 INR/USD -> ₹8,74,500 Over Budget)
@@ -893,13 +898,20 @@ export default function InvoiceExposurePage() {
       setDateA("2025-01-02");
       setDateB("2025-02-05");
       runSimulation("10000", "865000", "2025-01-02", "2025-02-05");
-    } else {
+    } else if (type === "weekend_fallback") {
       // Sunday Nov 29, 2026 -> rolls back to Friday Nov 27, 2026
       setInvoiceUsd("15000");
       setBudgetInr("1395000");
       setDateA("2026-11-25");
       setDateB("2026-11-29");
       runSimulation("15000", "1395000", "2026-11-25", "2026-11-29");
+    } else {
+      // Christmas Day is a market holiday; Frankfurter should roll back to Dec 24.
+      setInvoiceUsd("10000");
+      setBudgetInr("920000");
+      setDateA("2026-12-24");
+      setDateB("2026-12-25");
+      runSimulation("10000", "920000", "2026-12-24", "2026-12-25");
     }
   };
 
@@ -931,8 +943,9 @@ export default function InvoiceExposurePage() {
   };
 
   const presets = [
-    { id: "budget_flip" as const, label: "Demo 1: Budget-Flipping Dates" },
-    { id: "weekend_fallback" as const, label: "Demo 2: Sunday Weekend Fallback" },
+    { id: "budget_flip" as const, number: 1, description: "Budget-Flipping Dates" },
+    { id: "weekend_fallback" as const, number: 2, description: "Sunday Weekend Fallback" },
+    { id: "market_holiday" as const, number: 3, description: "Christmas Market Holiday" },
   ];
 
   return (
@@ -971,15 +984,31 @@ export default function InvoiceExposurePage() {
               <button
                 key={preset.id}
                 type="button"
-                onClick={() => applyPreset(preset.id)}
+                onClick={() => {
+                  setExpandedDemo((current) => current === preset.id ? null : preset.id);
+                  applyPreset(preset.id);
+                }}
                 aria-pressed={activePreset === preset.id}
-                className={`rounded-full border px-3.5 py-2 text-xs font-medium transition-[background-color,border-color,color,transform] duration-300 ${EASE} active:scale-[0.97] ${
+                aria-expanded={expandedDemo === preset.id}
+                aria-label={`Demo ${preset.number}: ${preset.description}`}
+                title={`Demo ${preset.number}: ${preset.description}`}
+                className={`group inline-flex items-center gap-0 overflow-hidden rounded-full border px-3.5 py-2 text-xs font-medium transition-[background-color,border-color,color,transform] duration-300 ${EASE} active:scale-[0.97] ${
                   activePreset === preset.id
                     ? "border-[#1D1D1F] bg-[#1D1D1F] text-white"
                     : "border-black/[0.08] bg-white text-[#1D1D1F] hover:border-black/[0.16]"
                 }`}
               >
-                {preset.label}
+                <span className="shrink-0">Demo {preset.number}</span>
+                <span
+                  aria-hidden="true"
+                  className={`overflow-hidden whitespace-nowrap transition-[max-width,margin,opacity] duration-300 ${
+                    expandedDemo === preset.id
+                      ? "ml-2 max-w-56 opacity-100"
+                      : "ml-0 max-w-0 opacity-0 group-hover:ml-2 group-hover:max-w-56 group-hover:opacity-100 group-focus-visible:ml-2 group-focus-visible:max-w-56 group-focus-visible:opacity-100"
+                  }`}
+                >
+                  {preset.description}
+                </span>
               </button>
             ))}
           </div>
