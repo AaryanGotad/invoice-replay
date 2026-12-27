@@ -44,10 +44,19 @@ interface ReplayResponse {
   ai_insight: TreasuryAIInsight;
 }
 
+interface InvoiceExtractResponse {
+  invoice_usd?: number;
+  suggested_budget_inr?: number;
+  date_a?: string;
+  date_b?: string;
+}
+
 const API_BASE = (
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
 ).replace(/\/+$/, "");
 const FIRST_RATE_DATE = "1999-01-04";
+const SAMPLE_INVOICE_TEXT =
+  "Supplier: Acme Components\nInvoice amount: USD 12,500\nInvoice date: 15/11/2026\nPayment terms: Net 30\nBudget: INR 1,150,000";
 
 const bankSpreads = [
   { value: 0, label: "0%", description: "Reference Rate" },
@@ -926,16 +935,33 @@ export default function InvoiceExposurePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ raw_text: rawInvoice }),
       });
-      const data = await res.json();
-      if (requestId === simulationRequestId.current) {
-        if (data.invoice_usd) setInvoiceUsd(String(data.invoice_usd));
-        if (data.suggested_budget_inr) setBudgetInr(String(data.suggested_budget_inr));
-        if (data.date_a) setDateA(data.date_a);
-        if (data.date_b) setDateB(data.date_b);
+      const body: unknown = await res.json();
+      if (!res.ok) {
+        const detail =
+          typeof body === "object" && body !== null && "detail" in body
+            ? body.detail
+            : undefined;
+        throw new Error(
+          getApiErrorMessage(detail, "Could not parse invoice text. Check the backend."),
+        );
       }
-    } catch {
+
+      const data = body as InvoiceExtractResponse;
       if (requestId === simulationRequestId.current) {
-        setError("Could not parse invoice text. Check backend API key.");
+        if (data.invoice_usd !== undefined) setInvoiceUsd(String(data.invoice_usd));
+        if (data.suggested_budget_inr !== undefined) {
+          setBudgetInr(String(data.suggested_budget_inr));
+        }
+        if (data.date_a !== undefined) setDateA(data.date_a);
+        if (data.date_b !== undefined) setDateB(data.date_b);
+      }
+    } catch (err: unknown) {
+      if (requestId === simulationRequestId.current) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Could not parse invoice text. Check the backend.",
+        );
       }
     } finally {
       setExtracting(false);
@@ -1062,30 +1088,47 @@ export default function InvoiceExposurePage() {
               }`}
             >
               <div className="overflow-hidden" inert={!drawerOpen}>
-                <div className="flex flex-col items-stretch gap-3 px-6 pb-4 sm:flex-row sm:items-center">
+                <div className="flex flex-col items-stretch gap-3 px-6 pb-4 sm:flex-row sm:items-start">
                   <label htmlFor="raw-invoice" className="sr-only">
                     Raw invoice text
                   </label>
-                  <input
+                  <textarea
                     id="raw-invoice"
-                    type="text"
+                    rows={3}
                     value={rawInvoice}
                     onChange={(e) => {
                       clearCurrentScenario();
                       setRawInvoice(e.target.value);
                     }}
-                    placeholder="e.g. Invoice #882 for $12,500 USD issued 2026-10-15, due 2026-11-29"
-                    className={`${inputClass} flex-1`}
+                    placeholder="Include invoice amount, invoice date, payment terms (e.g. Net 30), and budget if known."
+                    className={`${inputClass} min-h-20 flex-1 resize-y`}
                   />
-                  <button
-                    type="button"
-                    onClick={handleExtractInvoice}
-                    disabled={extracting || !rawInvoice.trim()}
-                    className={`whitespace-nowrap rounded-xl bg-[#1D1D1F] px-4 py-2.5 text-xs font-medium text-white transition-[background-color,opacity] duration-300 ${EASE} hover:bg-black disabled:opacity-40`}
-                  >
-                    {extracting ? "Extracting…" : "Auto-Fill with Gemini"}
-                  </button>
+                  <div className="flex shrink-0 gap-2 sm:flex-col">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearCurrentScenario();
+                        setRawInvoice(SAMPLE_INVOICE_TEXT);
+                      }}
+                      disabled={extracting}
+                      className={`whitespace-nowrap rounded-xl border border-black/[0.08] bg-white px-3 py-2.5 text-xs font-medium text-[#1D1D1F] transition-colors duration-300 ${EASE} hover:border-black/[0.16] disabled:opacity-40`}
+                    >
+                      Use sample
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExtractInvoice}
+                      disabled={extracting || !rawInvoice.trim()}
+                      className={`whitespace-nowrap rounded-xl bg-[#1D1D1F] px-4 py-2.5 text-xs font-medium text-white transition-[background-color,opacity] duration-300 ${EASE} hover:bg-black disabled:opacity-40`}
+                    >
+                      {extracting ? "Extracting…" : "Auto-Fill with Gemini"}
+                    </button>
+                  </div>
                 </div>
+                <p className="px-6 pb-4 text-[11px] leading-relaxed text-slate-500">
+                  Gemini only fills Pydantic-validated fields. Review them, then click Replay
+                  Exposure to run the FX calculations.
+                </p>
               </div>
             </div>
           </div>
