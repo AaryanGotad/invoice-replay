@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from openai import BadRequestError, RateLimitError
 from pydantic import ValidationError
 
 from backend import main
@@ -18,6 +19,36 @@ def valid_request(**overrides):
     }
     values.update(overrides)
     return main.ReplayRequest(**values)
+
+
+def rate_limit_error():
+    request = SimpleNamespace(headers={})
+    return RateLimitError(
+        "rate limit exceeded",
+        response=SimpleNamespace(
+            status_code=429,
+            request=request,
+            headers={},
+            history=[],
+            next_request=None,
+        ),
+        body=None,
+    )
+
+
+def bad_request_error():
+    request = SimpleNamespace(headers={})
+    return BadRequestError(
+        "invalid request",
+        response=SimpleNamespace(
+            status_code=400,
+            request=request,
+            headers={},
+            history=[],
+            next_request=None,
+        ),
+        body=None,
+    )
 
 
 class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -83,7 +114,14 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extracted.date_a, date(2026, 11, 15))
         self.assertEqual(extracted.date_b, date(2026, 12, 15))
         self.assertEqual(extracted.invoice_usd, 12500)
-        messages = gemini.chat.completions.create.await_args.kwargs["messages"]
+        request = gemini.chat.completions.create.await_args.kwargs
+        self.assertEqual(request["model"], "gemini-3.5-flash-lite")
+        self.assertEqual(
+            request["reasoning_effort"],
+            "low",
+        )
+        self.assertNotIn("temperature", request)
+        messages = request["messages"]
         self.assertIn("DD/MM/YYYY", messages[0]["content"])
         self.assertIn("Net 30", messages[0]["content"])
         self.assertEqual(messages[1]["content"], "Invoice date 15/11/2026; USD 12,500; Net 30")
@@ -112,6 +150,50 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(error.exception.status_code, 502)
         self.assertIn("failed validation", error.exception.detail)
+
+    async def test_gemini_rate_limit_returns_actionable_429_instead_of_500(self):
+        rate_limit = rate_limit_error()
+        gemini = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=unittest.mock.AsyncMock(
+                        side_effect=rate_limit
+                    )
+                )
+            )
+        )
+        with patch.object(main, "gemini_client", gemini):
+            with self.assertRaises(HTTPException) as error:
+                await main.extract_invoice_details(
+                    main.InvoiceExtractRequest(raw_text="USD invoice")
+                )
+
+        self.assertEqual(error.exception.status_code, 429)
+        self.assertIn("quota", error.exception.detail)
+        self.assertIn("manually", error.exception.detail)
+        gemini.chat.completions.create.assert_awaited_once()
+        self.assertEqual(
+            gemini.chat.completions.create.await_args.kwargs["model"],
+            "gemini-3.5-flash-lite",
+        )
+
+    async def test_gemini_bad_request_returns_actionable_error_instead_of_500(self):
+        gemini = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=unittest.mock.AsyncMock(side_effect=bad_request_error())
+                )
+            )
+        )
+        with patch.object(main, "gemini_client", gemini):
+            with self.assertRaises(HTTPException) as error:
+                await main.extract_invoice_details(
+                    main.InvoiceExtractRequest(raw_text="USD invoice")
+                )
+
+        self.assertEqual(error.exception.status_code, 502)
+        self.assertIn("Gemini rejected", error.exception.detail)
+        self.assertIn("manually", error.exception.detail)
 
 
 if __name__ == "__main__":
