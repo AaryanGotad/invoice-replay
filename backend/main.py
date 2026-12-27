@@ -390,7 +390,7 @@ def build_fallback_insight(
             first_recommendation,
             second_recommendation,
             "Ask your bank for its TT selling rate before wiring. A 1-1.5% markup can "
-            "change a borderline result (try the spread toggle below).",
+            "change a borderline result (try the spread toggle above).",
         ],
         model_used="fallback-deterministic",
     )
