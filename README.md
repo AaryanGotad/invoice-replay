@@ -1,4 +1,4 @@
-![Cover Image](static/cover)
+![Cover Image](static/cover.png)
 # Invoice Replay
 
 *See what an old exchange rate would have done to your invoice.*
