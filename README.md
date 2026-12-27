@@ -1,15 +1,15 @@
-# <PROJECT_NAME>
+# Invoice Replay
 
 *See what an old exchange rate would have done to your invoice.*
 
-A small business can owe a supplier in US dollars but plan its spending in rupees. This app compares the rupee cost of that same invoice on two past payment dates. It helps explain what happened; it does not predict what will happen next.
+I built this for Udbhav 2026's Finance PS1, the **INR-USD Invoice Exposure Replay** problem statement. A small business can owe a supplier in US dollars but plan its spending in rupees. This app compares the rupee cost of that same invoice on two past payment dates. It helps explain what happened; it does not predict what will happen next.
 
 ## 2. Live demo and video
 
 - Live demo: [Open the app](<LIVE_URL>)
 - Walkthrough video: [Watch the video](<VIDEO_URL>)
 
-The backend may be asleep on its free tier. On a first visit it can take up to about a minute to wake up; the page shows a small message while it checks the backend.
+The backend may be asleep on Render's free tier. The page shows a wake-up message while it checks the backend and offers a retry if it cannot connect within 90 seconds.
 
 ## 3. The problem I wanted to solve
 
@@ -159,7 +159,7 @@ Invoice extraction is different: it does not switch to another model. If it is u
 
 ## 11. Run it on your own computer
 
-The repository does not include a backend runtime requirements file or a `.env.example`. The backend install command below names the packages imported by the app; the dev requirements file adds pytest.
+The backend and frontend each include a `.env.example` with safe local defaults. Copy the file to `.env` in the same folder and fill in only the values you need; never commit a real API key.
 
 ### Backend
 
@@ -168,7 +168,7 @@ From the repository root, create and activate a virtual environment. In Windows 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install fastapi uvicorn httpx pydantic openai python-dotenv -r backend\requirements-dev.txt
+python -m pip install -r backend\requirements-dev.txt
 Set-Location backend
 $env:FRONTEND_ORIGINS = "http://localhost:3000"
 uvicorn main:app --reload --port 8000
@@ -179,13 +179,13 @@ On macOS or Linux, use these equivalent setup commands:
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install fastapi uvicorn httpx pydantic openai python-dotenv -r backend/requirements-dev.txt
+python -m pip install -r backend/requirements-dev.txt
 cd backend
 export FRONTEND_ORIGINS="http://localhost:3000"
 uvicorn main:app --reload --port 8000
 ```
 
-The API listens on **port 8000**. Its health check is `http://localhost:8000/health`. Set `GEMINI_API_KEY` in the environment before starting the backend to use Gemini. Treasury commentary still has a deterministic fallback without the key; invoice auto-fill needs Gemini.
+The API listens on **port 8000**. Its health check is `http://localhost:8000/health`. `GEMINI_API_KEY` is optional: without it, treasury commentary uses the rule-based brief and invoice extraction returns a friendly message so you can enter fields manually. Copy `backend/.env.example` to `backend/.env` to set local values.
 
 ### Frontend
 
@@ -206,7 +206,7 @@ npm ci
 NEXT_PUBLIC_API_BASE_URL="http://localhost:8000" npm run dev
 ```
 
-The frontend runs on **port 3000**. `NEXT_PUBLIC_API_BASE_URL` is optional for local use because it defaults to `http://localhost:8000`.
+The frontend runs on **port 3000**. `NEXT_PUBLIC_API_BASE_URL` defaults to `http://localhost:8000`; copy `frontend/.env.example` to `frontend/.env` to change it.
 
 ### Tests and checks
 
@@ -222,9 +222,9 @@ The backend tests use fake HTTP responses so they can check conversions, budget 
 
 ## 12. Deployment notes
 
-I plan to use Render's free tier for the backend. An inactive free-tier service may sleep, which is why the frontend checks `/health` when the page loads and keeps showing its wake-up message until the check succeeds.
+The deployment target is Vercel for the frontend and Render for the backend. An inactive Render free-tier service may sleep, which is why the frontend checks `/health` when the page loads and shows a wake-up message while it waits. After 90 seconds without a successful health response, it shows a friendly error and a **Try again** button.
 
-The frontend host is **`<FRONTEND_HOST>`**; replace it with the actual deployment provider or URL before publishing. Set `NEXT_PUBLIC_API_BASE_URL` in the frontend's build environment to the backend base URL. CORS is the browser's check that the backend allows a website to call it; set `FRONTEND_ORIGINS` on the backend to the frontend origin. It accepts comma-separated origins and defaults to `http://localhost:3000`. Add `GEMINI_API_KEY` to the backend environment only if you want the Gemini features. No API key belongs in the frontend.
+In Render, set the backend root directory to `backend` and the start command to `uvicorn main:app --host 0.0.0.0 --port $PORT`. Render supplies the port; the Python app does not hardcode one. Set `NEXT_PUBLIC_API_BASE_URL` in Vercel's build environment to the backend base URL before building the frontend. CORS is the browser's check that the backend allows a website to call it; set `FRONTEND_ORIGINS` on Render to the frontend origin. It accepts comma-separated origins, trims whitespace and trailing slashes, and defaults to `http://localhost:3000`. Add `GEMINI_API_KEY` to Render only if you want the Gemini features. No AI key belongs in the frontend.
 
 Each backend process keeps a rolling five-year in-memory cache, or short-term storage, capped at 2,048 individual date rates and 2,048 chart points across up to 16 chart windows. Older dates can still be fetched from Frankfurter. The cache is cleared when that process restarts.
 
@@ -240,7 +240,6 @@ Each backend process keeps a rolling five-year in-memory cache, or short-term st
 
 - This was my first time connecting an external AI API to one of my projects.
 - I learned to keep the conversion math separate from AI-generated text and extracted form suggestions.
-- I would add a committed backend runtime requirements file so local setup is easier to reproduce.
 - I would like to compare these reference rates with real bank quotes while keeping those quotes clearly separate from the audited historical replay.
 
 ## 15. Acknowledgements

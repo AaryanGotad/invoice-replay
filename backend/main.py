@@ -14,20 +14,32 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-app = FastAPI(title="INR-USD Invoice Exposure Replay API")
+
+def _configured_frontend_origins() -> List[str]:
+    origins = []
+    for configured_origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    ).split(","):
+        origin = configured_origin.strip().rstrip("/")
+        if not origin:
+            continue
+        if "*" in origin:
+            raise ValueError("FRONTEND_ORIGINS must not contain wildcard origins.")
+        origins.append(origin)
+    return origins
+
+
+app = FastAPI(title="Invoice Replay API")
 logger = logging.getLogger(__name__)
 
 # Allow configured frontend origins to call FastAPI
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        origin.strip()
-        for origin in os.getenv("FRONTEND_ORIGINS", "http://localhost:3000").split(",")
-        if origin.strip()
-    ],
+    allow_origins=_configured_frontend_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
 FRANKFURTER_BASE = "https://api.frankfurter.dev/v1"
@@ -43,11 +55,16 @@ GEMINI_MODEL_FALLBACKS = ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flas
 GEMINI_EXTRACTION_MODEL = "gemini-3.5-flash-lite"
 
 # Google AI Studio OpenAI-compatible client (Free Tier)
-gemini_client = AsyncOpenAI(
-    api_key=os.getenv("GEMINI_API_KEY", ""),
-    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-    timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
-    max_retries=0,
+gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+gemini_client: Optional[AsyncOpenAI] = (
+    AsyncOpenAI(
+        api_key=gemini_api_key,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        timeout=GEMINI_REQUEST_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
+    if gemini_api_key
+    else None
 )
 
 
@@ -410,7 +427,8 @@ async def generate_treasury_commentary(
     fallback_insight: TreasuryAIInsight,
 ) -> TreasuryAIInsight:
     """Calls Google AI Studio (free tier) with deterministic numbers grounded in prompt."""
-    if not os.getenv("GEMINI_API_KEY"):
+    client = gemini_client
+    if not os.getenv("GEMINI_API_KEY", "").strip() or client is None:
         return fallback_insight
 
     prompt = f"""
@@ -434,7 +452,7 @@ Verified Data:
     async def request_commentary() -> TreasuryAIInsight:
         for model_id in GEMINI_MODEL_FALLBACKS:
             try:
-                completion = await gemini_client.chat.completions.create(
+                completion = await client.chat.completions.create(
                     model=model_id,
                     messages=[{"role": "user", "content": prompt}],
                     response_format={"type": "json_object"},
@@ -468,7 +486,7 @@ Verified Data:
 # ---------- API Endpoints ----------
 @app.get("/")
 def read_root():
-    return {"message": "Welcome to the INR USD Invoice Exposure Replay API!"}
+    return {"message": "Welcome to the Invoice Replay API!"}
 
 
 @app.get("/health")
@@ -550,6 +568,16 @@ async def replay_invoice_exposure(req: ReplayRequest):
 )
 async def extract_invoice_details(req: InvoiceExtractRequest) -> InvoiceExtractResponse:
     """Extract and validate invoice fields without running the FX calculation."""
+    client = gemini_client
+    if not os.getenv("GEMINI_API_KEY", "").strip() or client is None:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Invoice extraction is unavailable because GEMINI_API_KEY is not configured. "
+                "Enter the invoice fields manually."
+            ),
+        )
+
     try:
         messages = [
             {
@@ -569,7 +597,7 @@ async def extract_invoice_details(req: InvoiceExtractRequest) -> InvoiceExtractR
             },
             {"role": "user", "content": req.raw_text},
         ]
-        completion = await gemini_client.chat.completions.create(
+        completion = await client.chat.completions.create(
             model=GEMINI_EXTRACTION_MODEL,
             messages=messages,
             response_format={"type": "json_object"},
@@ -600,6 +628,19 @@ async def extract_invoice_details(req: InvoiceExtractRequest) -> InvoiceExtractR
                 "Gemini Flash-Lite is rate-limited or its quota is exhausted. Wait and try "
                 "again, check the quota for the API key's Google AI Studio project, or enter "
                 "the invoice fields manually."
+            ),
+        ) from exc
+    except OpenAIError as exc:
+        logger.warning(
+            "Gemini invoice extraction failed for %s: %s",
+            GEMINI_EXTRACTION_MODEL,
+            exc,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Gemini invoice extraction is temporarily unavailable. "
+                "Try again later or enter the invoice fields manually."
             ),
         ) from exc
     except (IndexError, TypeError, ValidationError) as exc:

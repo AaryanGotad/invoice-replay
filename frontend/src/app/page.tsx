@@ -2,6 +2,7 @@
 
 import React, { useEffect, useId, useRef, useState } from "react";
 import FxTrendChart from "@/components/FxTrendChart";
+import { API_BASE_URL } from "@/lib/config";
 
 // TypeScript interfaces matching FastAPI's Pydantic response models
 
@@ -51,10 +52,10 @@ interface InvoiceExtractResponse {
   date_b?: string;
 }
 
-const API_BASE = (
-  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
-).replace(/\/+$/, "");
 const FIRST_RATE_DATE = "1999-01-04";
+const HEALTH_CHECK_TIMEOUT_MS = 10_000;
+const HEALTH_RETRY_INTERVAL_MS = 5_000;
+const HEALTH_STARTUP_TIMEOUT_MS = 90_000;
 const SAMPLE_INVOICE_TEXT =
   "Supplier: Acme Components\nInvoice amount: USD 12,500\nInvoice date: 15/11/2026\nPayment terms: Net 30\nBudget: INR 1,150,000";
 
@@ -768,6 +769,8 @@ export default function InvoiceExposurePage() {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [serverWaking, setServerWaking] = useState<boolean>(true);
+  const [healthError, setHealthError] = useState<boolean>(false);
+  const [healthRetryAttempt, setHealthRetryAttempt] = useState(0);
   const simulationRequestId = useRef(0);
 
   // Extra AI Feature: Raw Invoice Text Extractor state
@@ -783,30 +786,56 @@ export default function InvoiceExposurePage() {
 
   useEffect(() => {
     let cancelled = false;
-    let retryTimeout: ReturnType<typeof setTimeout>;
+    let retryTimeout: ReturnType<typeof setTimeout> | undefined;
+    let activeController: AbortController | null = null;
+    const deadline = Date.now() + HEALTH_STARTUP_TIMEOUT_MS;
 
     const checkServerHealth = async () => {
+      const controller = new AbortController();
+      activeController = controller;
+      const requestTimeout = setTimeout(
+        () => controller.abort(),
+        HEALTH_CHECK_TIMEOUT_MS,
+      );
+
       try {
-        const response = await fetch(`${API_BASE}/health`, { cache: "no-store" });
-        if (response.ok) {
-          if (!cancelled) setServerWaking(false);
-          return;
+        const response = await fetch(`${API_BASE_URL}/health`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error("Health check failed.");
+        }
+
+        if (!cancelled) {
+          setServerWaking(false);
+          setHealthError(false);
         }
       } catch {
-        // The backend may still be starting; retry below.
-      }
+        if (cancelled) return;
+        if (Date.now() >= deadline) {
+          setServerWaking(false);
+          setHealthError(true);
+          return;
+        }
 
-      if (!cancelled) {
-        retryTimeout = setTimeout(() => void checkServerHealth(), 5000);
+        retryTimeout = setTimeout(
+          () => void checkServerHealth(),
+          Math.min(HEALTH_RETRY_INTERVAL_MS, deadline - Date.now()),
+        );
+      } finally {
+        clearTimeout(requestTimeout);
+        if (activeController === controller) activeController = null;
       }
     };
 
     void checkServerHealth();
     return () => {
       cancelled = true;
-      clearTimeout(retryTimeout);
+      if (retryTimeout !== undefined) clearTimeout(retryTimeout);
+      activeController?.abort();
     };
-  }, []);
+  }, [healthRetryAttempt]);
 
   const clearCurrentScenario = () => {
     simulationRequestId.current += 1;
@@ -869,7 +898,7 @@ export default function InvoiceExposurePage() {
 
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/api/replay`, {
+      const res = await fetch(`${API_BASE_URL}/api/replay`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -930,7 +959,7 @@ export default function InvoiceExposurePage() {
     const requestId = simulationRequestId.current;
     setExtracting(true);
     try {
-      const res = await fetch(`${API_BASE}/api/extract-invoice`, {
+      const res = await fetch(`${API_BASE_URL}/api/extract-invoice`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ raw_text: rawInvoice }),
@@ -968,6 +997,12 @@ export default function InvoiceExposurePage() {
     }
   };
 
+  const retryServerHealth = () => {
+    setServerWaking(true);
+    setHealthError(false);
+    setHealthRetryAttempt((attempt) => attempt + 1);
+  };
+
   const presets = [
     { id: "budget_flip" as const, number: 1, description: "Budget-Flipping Dates" },
     { id: "weekend_fallback" as const, number: 2, description: "Sunday Weekend Fallback" },
@@ -990,18 +1025,34 @@ export default function InvoiceExposurePage() {
             Waking the server, about 30 seconds on the first visit.
           </div>
         )}
+        {healthError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200/70 bg-red-50 px-3 py-2 text-xs text-red-800"
+          >
+            <span>
+              We couldn&apos;t reach the backend. It may still be starting; please try again.
+            </span>
+            <button
+              type="button"
+              onClick={retryServerHealth}
+              className="rounded-lg border border-red-300 px-3 py-1.5 font-semibold hover:bg-red-100 focus-visible:outline-2 focus-visible:outline-red-600"
+            >
+              Try again
+            </button>
+          </div>
+        )}
         {/* Header */}
         <header className="flex flex-col justify-between gap-5 md:flex-row md:items-end">
           <div className="max-w-2xl">
             <p className="text-xs font-semibold uppercase tracking-[0.12em] text-blue-600">
-              Udbhav 2026 · Finance PS1
+              Udbhav 2026 · Finance PS1 · Problem: INR-USD Invoice Exposure Replay
             </p>
             <h1 className="mt-2 text-balance text-3xl font-semibold tracking-tight sm:text-4xl">
-              INR–USD Invoice Exposure Replay
+              Invoice Replay
             </h1>
             <p className="mt-2 text-pretty text-sm leading-relaxed text-slate-500 sm:text-base">
-              Replay what a USD invoice would have cost in rupees on two payment dates, and see
-              whether timing alone breaks your budget.
+              See what an old exchange rate would have done to your invoice.
             </p>
           </div>
 
@@ -1374,13 +1425,14 @@ export default function InvoiceExposurePage() {
         {/* Mandatory Hackathon AI Disclosure Footer */}
         <footer className="flex flex-col justify-between gap-2 border-t border-black/[0.08] pt-5 text-xs leading-relaxed text-slate-500 sm:flex-row">
           <p className="max-w-3xl">
-            <strong className="font-semibold text-slate-600">AI Disclosure:</strong> Deterministic
-            FX conversion &amp; fallback logic engineered in Python/FastAPI; treasury narrative
-            &amp; invoice extraction powered via Google AI Studio (
-            <code className="font-mono">gemini-helium</code> /{" "}  
+            <strong className="font-semibold text-slate-600">Invoice Replay AI Disclosure:</strong>{" "}
+            Python/FastAPI fetches historical rates and calculates the replay costs. Treasury
+            commentary uses Google AI Studio (
+            <code className="font-mono">gemini-helium</code> /{" "}
             <code className="font-mono">gemini-4-hydrogen</code> /{" "}
-            <code className="font-mono">gemini-3.8-flash</code>), grounded in the deterministic
-            Python math.
+            <code className="font-mono">gemini-3.8-flash</code>); invoice extraction uses only{" "}
+            <code className="font-mono">gemini-3.5-flash-lite</code>. Review extracted fields
+            before running the replay.
           </p>
           <p className="shrink-0">Dev Tools: VS Code + GitHub Copilot, Gemini, Claude</p>
         </footer>

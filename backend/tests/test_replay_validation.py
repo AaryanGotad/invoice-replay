@@ -1,3 +1,4 @@
+import os
 import unittest
 from datetime import date, timedelta
 from types import SimpleNamespace
@@ -52,6 +53,21 @@ def bad_request_error():
 
 
 class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
+    def test_frontend_origins_are_trimmed_and_trailing_slashes_removed(self):
+        with patch.dict(
+            os.environ,
+            {"FRONTEND_ORIGINS": " http://localhost:3000/ , https://app.example/// "},
+        ):
+            self.assertEqual(
+                main._configured_frontend_origins(),
+                ["http://localhost:3000", "https://app.example"],
+            )
+
+    def test_wildcard_frontend_origin_is_rejected(self):
+        with patch.dict(os.environ, {"FRONTEND_ORIGINS": "*"}):
+            with self.assertRaisesRegex(ValueError, "must not contain wildcard"):
+                main._configured_frontend_origins()
+
     async def test_equal_dates_are_rejected(self):
         request = valid_request(date_b="2025-01-02")
 
@@ -104,7 +120,9 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         )
-        with patch.object(main, "gemini_client", gemini):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            main, "gemini_client", gemini
+        ):
             extracted = await main.extract_invoice_details(
                 main.InvoiceExtractRequest(
                     raw_text="Invoice date 15/11/2026; USD 12,500; Net 30"
@@ -142,7 +160,9 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         )
-        with patch.object(main, "gemini_client", gemini):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            main, "gemini_client", gemini
+        ):
             with self.assertRaises(HTTPException) as error:
                 await main.extract_invoice_details(
                     main.InvoiceExtractRequest(raw_text="USD invoice")
@@ -162,7 +182,9 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         )
-        with patch.object(main, "gemini_client", gemini):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            main, "gemini_client", gemini
+        ):
             with self.assertRaises(HTTPException) as error:
                 await main.extract_invoice_details(
                     main.InvoiceExtractRequest(raw_text="USD invoice")
@@ -185,7 +207,9 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         )
-        with patch.object(main, "gemini_client", gemini):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), patch.object(
+            main, "gemini_client", gemini
+        ):
             with self.assertRaises(HTTPException) as error:
                 await main.extract_invoice_details(
                     main.InvoiceExtractRequest(raw_text="USD invoice")
@@ -194,6 +218,27 @@ class ReplayValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status_code, 502)
         self.assertIn("Gemini rejected", error.exception.detail)
         self.assertIn("manually", error.exception.detail)
+
+    async def test_invoice_extraction_without_key_returns_actionable_503(self):
+        gemini = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=unittest.mock.AsyncMock())
+            )
+        )
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch.object(
+            main,
+            "gemini_client",
+            gemini,
+        ):
+            with self.assertRaises(HTTPException) as error:
+                await main.extract_invoice_details(
+                    main.InvoiceExtractRequest(raw_text="USD invoice")
+                )
+
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertIn("GEMINI_API_KEY", error.exception.detail)
+        self.assertIn("manually", error.exception.detail)
+        gemini.chat.completions.create.assert_not_awaited()
 
 
 if __name__ == "__main__":
