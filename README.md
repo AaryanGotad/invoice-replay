@@ -1,3 +1,4 @@
+![Cover Image](static/cover)
 # Invoice Replay
 
 *See what an old exchange rate would have done to your invoice.*
@@ -6,8 +7,8 @@ I built this for Udbhav 2026's Finance PS1, the **INR-USD Invoice Exposure Repla
 
 ## 2. Live demo and video
 
-- Live demo: [Open the app](<LIVE_URL>)
-- Walkthrough video: [Watch the video](<VIDEO_URL>)
+- Live demo: [Open the app](https://invoice-replay.vercel.app/)
+- Walkthrough video: [Watch the video] (To be updated soon)
 
 The backend may be asleep on Render's free tier. The page shows a wake-up message while it checks the backend and offers a retry if it cannot connect within 90 seconds.
 
